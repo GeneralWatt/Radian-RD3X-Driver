@@ -46,6 +46,12 @@ class RD3X:
 
         packet = build_packet(command,payload)
 
+        print(
+            f"[RD3X TX] command=0x{command:02X} "
+            f"payload={payload.hex(' ').upper()} "
+            f"frame={packet.hex(' ').upper()}"
+        )
+
         with self.transport.lock:
 
             self.transport.serial.reset_input_buffer()
@@ -54,7 +60,17 @@ class RD3X:
 
             self.transport.serial.flush()
 
-            head = self.transport.read_exact(2)
+            try:
+                head = self.transport.read_exact(2)
+            except RD3XTimeout:
+                print(
+                    f"[RD3X RX TIMEOUT] command=0x{command:02X} "
+                    f"waiting for response header; "
+                    f"bytes_waiting={self.transport.serial.in_waiting}"
+                )
+                raise
+
+            print(f"[RD3X RX] command=0x{command:02X} header={head.hex(' ').upper()}")
 
             ack = head[0] & 0x0F
 
@@ -63,12 +79,14 @@ class RD3X:
                 time.sleep(0.25)
 
                 head = self.transport.read_exact(2)
+                print(f"[RD3X RX] command=0x{command:02X} delayed_header={head.hex(' ').upper()}")
 
                 ack = head[0] & 0x0F
 
             if ack == Ack.NO_DATA:
 
                 frame = head + self.transport.read_exact(2)
+                print(f"[RD3X RX] command=0x{command:02X} no_data_frame={frame.hex(' ').upper()}")
 
                 return b""
 
@@ -81,6 +99,12 @@ class RD3X:
             crc = self.transport.read_exact(2)
 
             frame = (head + length_bytes + payload + crc)
+
+            print(
+                f"[RD3X RX] command=0x{command:02X} "
+                f"length={length} payload={payload.hex(' ').upper()} "
+                f"frame={frame.hex(' ').upper()}"
+            )
 
             if (struct.unpack(">H", crc)[0] != checksum(frame[:-2])):
                 raise RD3XChecksumError()
@@ -192,7 +216,7 @@ class RD3X:
         harmonic: int,
         voltage: bool = True,
         phases=("A",),
-        timeout: float = 5.0
+        timeout: float = 5.0,
     ):
         """
         Read a single harmonic.
@@ -220,33 +244,99 @@ class RD3X:
         dict
         """
 
-        if not 1 <= harmonic <= 50:
-            raise ValueError(
-                "harmonic must be 1..50"
-            )
+        if not 2 <= harmonic <= 50:
+            raise ValueError("harmonic must be 2..50 (the fundamental is excluded)")
 
 
         phases = tuple(phase.upper() for phase in phases)
-        if len(phases) != 1 or phases[0] not in ("A", "B", "C"):
-            raise ValueError("Read one phase per RD-3X DCA: phases must be ('A',), ('B',), or ('C',)")
+        if not phases or len(set(phases)) != len(phases) or any(
+            phase not in ("A", "B", "C") for phase in phases
+        ):
+            raise ValueError("phases must contain unique values from 'A', 'B', and 'C'")
 
-        # Command 0F reads the harmonic table for the DCA connected to the
-        # instrument. The DSP offset is in 4-byte words; each harmonic has
-        # three TI floats (amplitude, phase, distortion).
-        offset = (harmonic - 1) * VALUES_PER_HARMONIC
-        payload = struct.pack(">HI", BYTES_PER_HARMONIC, offset)
-        data = self.transact(CMD_READ_HARMONIC, payload)
+        # RD-33 firmware 07.05.31 responds to command 28h with the requested
+        # harmonic's status and data. In this response, each phase occupies
+        # 14 bytes: status (1), harmonic number (1), then three TI floats.
+        control = 0x02 if voltage else 0x03
+        # On this RD-33/firmware, the requested data order is one less than
+        # the harmonic index sent to command 28h (e.g. request 6 returns 5th).
+        trigger_harmonic = harmonic + 1
+        trigger = bytes((control, trigger_harmonic, 1, 0))
+        payload = self.transact(CMD_TRIGGER_HARMONIC, trigger)
 
-        if len(data) != BYTES_PER_HARMONIC:
-            raise RD3XProtocolError(
-                f"Expected {BYTES_PER_HARMONIC} bytes of harmonic data, received {len(data)}"
-            )
+        wanted_status = HarmonicStatus.VOLTAGE_READY if voltage else HarmonicStatus.CURRENT_READY
+        phase_offsets = {"A": 0, "B": 14, "C": 28}
+        deadline = time.monotonic() + timeout
 
-        return {
-            phases[0]: {
+        while True:
+            if all(
+                len(payload) > phase_offsets[phase]
+                and payload[phase_offsets[phase]] == wanted_status
+                for phase in phases
+            ):
+                break
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Harmonic {harmonic} analysis timed out")
+
+            time.sleep(0.05)
+            payload = self.transact(CMD_TRIGGER_HARMONIC, bytes((0x00, 0x00)))
+
+        results = {}
+        for phase in phases:
+            data_start = phase_offsets[phase] + 1
+            data_end = data_start + 13
+            if len(payload) < data_end:
+                raise RD3XProtocolError(
+                    f"Expected at least {data_end} bytes for phase {phase}, "
+                    f"received {len(payload)}"
+                )
+
+            device_harmonic = payload[data_start]
+            if device_harmonic != trigger_harmonic:
+                raise RD3XProtocolError(
+                    f"Phase {phase}: requested device harmonic index "
+                    f"{trigger_harmonic}, received {device_harmonic}"
+                )
+
+            results[phase] = {
                 "harmonic": harmonic,
-                "amplitude": decode_ti_float(data[0:4]),
-                "phase": decode_ti_float(data[4:8]),
-                "distortion": decode_ti_float(data[8:12]),
+                "device_harmonic": device_harmonic,
+                "amplitude": decode_ti_float(payload[data_start + 1:data_start + 5]),
+                "phase": decode_ti_float(payload[data_start + 5:data_start + 9]),
+                "distortion": decode_ti_float(payload[data_start + 9:data_start + 13]),
             }
-        }
+
+        return results
+
+    def read_harmonic_spectrum(
+        self,
+        voltage: bool = True,
+        phases=("A",),
+        harmonics=range(2, 51),
+        timeout: float = 5.0,
+    ):
+        """Read a sequence of harmonic orders (2..50) one at a time.
+
+        Returns a mapping of phase to harmonic order to measurement, e.g.
+        {"A": {2: {"amplitude": ..., "phase": ..., "distortion": ...}}}.
+        Each harmonic is triggered and read separately by command 28h.
+        """
+        harmonics = tuple(harmonics)
+        if not harmonics:
+            raise ValueError("harmonics must contain at least one order")
+        if any(not 2 <= harmonic <= 50 for harmonic in harmonics):
+            raise ValueError("all harmonic orders must be 2..50")
+
+        phases = tuple(phase.upper() for phase in phases)
+        spectrum = {phase: {} for phase in phases}
+        for harmonic in harmonics:
+            reading = self.read_harmonic(
+                harmonic=harmonic,
+                voltage=voltage,
+                phases=phases,
+                timeout=timeout,
+            )
+            for phase, values in reading.items():
+                spectrum[phase][harmonic] = values
+        return spectrum
